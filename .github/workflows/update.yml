@@ -1,0 +1,182 @@
+# Keeps this pacman repository on the newest Axolot release. Every six hours (and on demand) it
+# looks for a release it does not have yet, signs that release's Arch package, publishes it with
+# the signed database as assets of the "x86_64" release, and then installs it from there in a
+# clean Arch Linux, the way the README tells users to.
+name: Update
+
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Axolot version (its tag); empty for the newest release
+        required: false
+      force:
+        description: Publish it again even if the repository already has it
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - update.sh
+      - .github/workflows/update.yml
+  pull_request:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-${{ github.event_name == 'pull_request' && github.ref || 'main' }}
+  cancel-in-progress: false
+
+env:
+  # The key that signs the packages and the database (axolot.asc is its public half).
+  SIGNING_KEY: 0D6D7C8796192282E39EAF796FCA5EC3FBA1959F
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck -s sh update.sh
+
+  update:
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.version.outputs.changed }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed base-devel git github-cli
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # packages.sh, for releases that ship no Arch package.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Josue2727/Axolot
+          path: axolot
+          sparse-checkout: packaging/linux
+
+      - name: Which version
+        id: version
+        env:
+          WANTED: ${{ inputs.version }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          v=$WANTED
+          if [ -z "$v" ]; then
+            # The newest release (pre-releases too: every release is a beta for now) with a Linux build.
+            v=$(gh api 'repos/Josue2727/Axolot/releases?per_page=30' --jq '[.[] | select(.draft | not)
+              | select(any(.assets[]; .name | test("-linux-x86_64\\.tar\\.gz$")))][0].tag_name // empty')
+          fi
+          [ -n "$v" ] || { echo "no Axolot release with a Linux build"; exit 1; }
+          have=$(gh release view x86_64 -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name' 2>/dev/null |
+            sed -n 's/^axolot-bin-\(.*\)-[0-9]*-x86_64\.pkg\.tar\.zst$/\1/p')
+          changed=true
+          if [ "$have" = "$(echo "$v" | tr '-' '_')" ] && [ "$FORCE" != true ]; then changed=false; fi
+          echo "Axolot $v; the repository has ${have:-nothing}; publish: $changed"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+
+      - name: Signing key
+        if: steps.version.outputs.changed == 'true' && github.event_name != 'pull_request'
+        env:
+          PACMAN_GPG_KEY: ${{ secrets.PACMAN_GPG_KEY }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          printf '%s\n' "$PACMAN_GPG_KEY" | gpg --batch --quiet --import
+          gpg --batch --list-secret-keys --with-colons | grep -q "^fpr:*$SIGNING_KEY:" ||
+            { echo "the PACMAN_GPG_KEY secret is not the key $SIGNING_KEY"; exit 1; }
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+
+      - name: Publish
+        if: steps.version.outputs.changed == 'true' && github.event_name != 'pull_request'
+        env:
+          AXOLOT_SRC: ${{ github.workspace }}/axolot
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          useradd -m builder
+          sh update.sh "$VERSION" "$RUNNER_TEMP/work"
+
+      # The current version in a file of the repository: a commit for each release also keeps
+      # GitHub from turning the schedule off (it does after 60 days without activity).
+      - name: Record the version
+        if: steps.version.outputs.changed == 'true' && github.event_name != 'pull_request'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          echo "$VERSION" > VERSION
+          git add VERSION
+          if ! git diff --cached --quiet; then
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -q -m "Axolot $VERSION"
+            git push -q origin HEAD:main
+          fi
+
+      # Pull requests: the same steps with a throwaway key, without publishing.
+      - name: Dry run
+        if: github.event_name == 'pull_request'
+        env:
+          AXOLOT_SRC: ${{ github.workspace }}/axolot
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          mkdir -p -m 700 "$GNUPGHOME"
+          gpg --batch --pinentry-mode loopback --passphrase '' --quick-gen-key "dry run" ed25519 sign 1d
+          export SIGNING_KEY="$(gpg --list-keys --with-colons | awk -F: '/^fpr/ { print $10; exit }')"
+          useradd -m builder
+          # Everything but the upload: gh is replaced by a stand-in that only prints.
+          mkdir -p "$RUNNER_TEMP/bin"
+          printf '#!/bin/sh\necho "gh $*" >&2\n' > "$RUNNER_TEMP/bin/gh"
+          chmod +x "$RUNNER_TEMP/bin/gh"
+          PATH="$RUNNER_TEMP/bin:$PATH" sh update.sh "$VERSION" "$RUNNER_TEMP/work"
+          ls -l "$RUNNER_TEMP/work/upload"
+
+  # Like a user: add the key and the repository, install axolot-bin with pacman's default
+  # signature checks, open the app (Xvfb + software Vulkan) and remove it again.
+  verify:
+    needs: update
+    if: github.event_name != 'pull_request' && (needs.update.outputs.changed == 'true' || github.event_name != 'schedule')
+    runs-on: ubuntu-24.04
+    container: archlinux:latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Josue2727/Axolot
+          path: axolot
+          sparse-checkout: packaging/linux
+
+      - name: Add the repository
+        run: |
+          pacman-key --init
+          pacman-key --add axolot.asc
+          pacman-key --lsign-key "$SIGNING_KEY"
+          printf '\n[axolot]\nServer = https://github.com/%s/releases/download/x86_64\n' "$GITHUB_REPOSITORY" >> /etc/pacman.conf
+
+      - name: Install axolot-bin from it
+        run: |
+          pacman -Syu --noconfirm axolot-bin
+          pacman -Qi axolot-bin | grep -E '^(Name|Version|Validated By)'
+          for f in /usr/bin/axolot /usr/lib/axolot/*.so*; do
+            if ldd "$f" | grep 'not found'; then echo "$f is missing libraries"; exit 1; fi
+          done
+
+      - name: Open it
+        run: |
+          pacman -S --noconfirm --needed xorg-server-xvfb vulkan-swrast mesa ttf-dejavu
+          sh axolot/packaging/linux/humo.sh /usr/bin/axolot
+
+      - name: Remove it
+        run: |
+          pacman -R --noconfirm axolot-bin
+          if [ -e /usr/bin/axolot ] || [ -e /usr/lib/axolot ]; then echo "files left behind"; exit 1; fi
