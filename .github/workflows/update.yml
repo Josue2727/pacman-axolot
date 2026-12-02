@@ -167,8 +167,12 @@ jobs:
         run: |
           pacman -Syu --noconfirm axolot-bin
           pacman -Qi axolot-bin | grep -E '^(Name|Version|Validated By)'
-          for f in /usr/bin/axolot /usr/lib/axolot/*.so*; do
-            if ldd "$f" | grep 'not found'; then echo "$f is missing libraries"; exit 1; fi
+          # The bundled FFmpeg libraries find each other because Axolot opens libavutil first.
+          for f in /usr/bin/axolot /usr/lib/axolot/*.so.*; do
+            if LD_LIBRARY_PATH=/usr/lib/axolot ldd "$f" | grep 'not found'; then echo "$f is missing libraries"; exit 1; fi
+          done
+          for l in libwayland-client.so.0 libvulkan.so.1 libfontconfig.so.1 libopus.so.0; do
+            ldconfig -p | grep -q "$l" || { echo "$l is not installed: the package should depend on it"; exit 1; }
           done
 
       - name: Open it
